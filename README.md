@@ -1,6 +1,6 @@
 # LSZV
 
-Automata Python szkript, amely lekéri a [Hetednapi Adventista Egyház Sáfársági Osztályának](https://adventista.hu/szolgalat-es-kuldetes/safarsagi-osztaly/) oldaláról az aktuális (legközelebbi) szombathoz tartozó videót, FFmpeg segítségével levágja a végéről az outrót (alapértelmezetten az utolsó 5 másodpercet), majd a [God First Videos - GC Stewardship Ministries](https://www.youtube.com/@godfirstvideos-gcstewards/videos) YouTube-csatornáról megkeresi, letölti és olvasható, legfeljebb 2 soros formátumra tisztítja az angol feliratot (`.srt`).
+Automata Python szkript, amely lekéri a [Hetednapi Adventista Egyház Sáfársági Osztályának](https://adventista.hu/szolgalat-es-kuldetes/safarsagi-osztaly/) oldaláról az aktuális (legközelebbi) szombathoz tartozó videót, FFmpeg segítségével levágja a végéről az outrót (alapértelmezetten az utolsó 5 másodpercet), majd a [God First Videos - GC Stewardship Ministries](https://www.youtube.com/@godfirstvideos-gcstewards/videos) YouTube-csatornáról megkeresi, letölti az angol feliratot (`.srt`).
 
 Külső Python-csomagot (`pip install`) nem igényel, kizárólag a Python standard könyvtárára támaszkodik.
 

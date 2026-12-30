@@ -1,0 +1,8 @@
+Szombati_videok/
+*.mp4
+*.srt
+*.part
+ffmpeg.exe
+ffprobe.exe
+yt-dlp.exe
+__pycache__/

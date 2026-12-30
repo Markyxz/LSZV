@@ -52,7 +52,7 @@ py letolt_szombati_video.py --no-trim
 py letolt_szombati_video.py --no-sub
 
 # Konkrét YouTube-link megadása automatikus keresés helyett
-py letolt_szombati_video.py --yt-url "[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=)..."
+py letolt_szombati_video.py --yt-url "https://www.youtube.com/watch?v=..."
 
 # Egy már meglévő SRT feliratfájl megtisztítása (max. 2 sorosra, átfedések nélkül)
 py letolt_szombati_video.py --clean-srt "Szombati_videok\fajlnev - angol_felirat.srt"

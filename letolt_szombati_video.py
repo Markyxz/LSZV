@@ -1,10 +1,16 @@
+import argparse
 import datetime
+import difflib
 import html
+import json
 import math
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import textwrap
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +22,15 @@ DOWNLOAD_DIR = Path(__file__).resolve().parent / "Szombati_videok"
 TRIM_END_SECONDS = 5.0
 TRIM_REENCODE = False   # False = gyors, veszteségmentes (-c copy); True = pontos újrakódolás
 KEEP_ORIGINAL = False   # True = megtartja a vágatlan eredeti videót is
+
+DOWNLOAD_SUBTITLE = True
+YT_CHANNEL_URL = "https://www.youtube.com/@godfirstvideos-gcstewards/videos"
+YT_PLAYLIST_LIMIT = 120
+YT_MIN_MATCH_SCORE = 0.58
+# VLC/MPV automatikus betöltéséhez állítsd ".srt"-re
+SUBTITLE_SUFFIX = " - angol_felirat.srt"
+SUBTITLE_MAX_LINES = 2
+SUBTITLE_MAX_CHARS = 42  # Ha nagy betűméret mellett így is 3 sorba töri, vedd lejjebb (pl. 34-38)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -37,6 +52,8 @@ MONTHS = {
     "december": 12, "dec": 12,
 }
 MONTH_PATTERN = "|".join(sorted(MONTHS.keys(), key=len, reverse=True))
+
+_SRT_TIME_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 
 
 def get_target_saturday(today: datetime.date | None = None) -> datetime.date:
@@ -74,7 +91,6 @@ def extract_section_year(tag_html: str, max_year: int) -> int | None:
     text = strip_tags(tag_html)
     if not text or len(text) > 60:
         return None
-    # Teljes dátumot tartalmazó sorok/gombok ne írják felül az évszekciót
     if re.search(rf"(?<![a-zöüóőúéáűí])(?:{MONTH_PATTERN})(?![a-zöüóőúéáűí])", text.lower()):
         return None
     if re.search(r"\b20\d{2}\s*[.\-/]\s*\d{1,2}\s*[.\-/]\s*\d{1,2}\b", text):
@@ -90,7 +106,6 @@ def extract_section_year(tag_html: str, max_year: int) -> int | None:
 
 def guess_year_from_code(text: str, max_year: int, strict_yyww: bool = True) -> int | None:
     if strict_yyww:
-        # 1. Teljes dátum a fájlnévben/szövegben (pl. 2026-12-26)
         m = re.search(
             r"\b(20\d{2})[.\-_/](0?[1-9]|1[0-2])[.\-_/](0?[1-9]|[12]\d|3[01])\b",
             text,
@@ -100,7 +115,6 @@ def guess_year_from_code(text: str, max_year: int, strict_yyww: bool = True) -> 
             if 2010 <= y <= max_year:
                 return y
 
-        # 2. Egyértelmű YYWW kód (pl. 2652 -> 2026, 2052 -> 2020, 3001 -> 2030)
         for m in re.finditer(
             r"(?:^|[_\-\s\(/#])(1[5-9]|[2-9]\d)(0[1-9]|[1-4]\d|5[0-3])(?:[_\-\s\.:,\)]|$)",
             text,
@@ -111,7 +125,6 @@ def guess_year_from_code(text: str, max_year: int, strict_yyww: bool = True) -> 
                 return yy_year
         return None
 
-    # Végső tartalék: csak érvényes évszámot fogadunk el
     m = re.search(r"\b(20\d{2})\b", text)
     if m:
         y = int(m.group(1))
@@ -138,42 +151,36 @@ def parse_date(
 
     lower = text.lower()
 
-    # YYYY-MM-DD / YYYY. MM. DD. / YYYY/MM/DD
     m = re.search(r"\b(20\d{2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})\.?(?!\d)", text)
     if m:
         res = valid_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         if res:
             return res
 
-    # YYYY. hónap DD.
     m = re.search(rf"\b(20\d{{2}})\.?\s+({MONTH_PATTERN})\.?\s+(\d{{1,2}})\.?(?!\d)", lower)
     if m:
         res = valid_date(int(m.group(1)), MONTHS[m.group(2)], int(m.group(3)))
         if res:
             return res
 
-    # Month DD, YYYY
     m = re.search(rf"\b({MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+(20\d{{2}})\b", lower)
     if m:
         res = valid_date(int(m.group(3)), MONTHS[m.group(1)], int(m.group(2)))
         if res:
             return res
 
-    # DD Month YYYY
     m = re.search(rf"\b(\d{{1,2}})\.?\s+({MONTH_PATTERN})\.?\s+(20\d{{2}})\b", lower)
     if m:
         res = valid_date(int(m.group(3)), MONTHS[m.group(2)], int(m.group(1)))
         if res:
             return res
 
-    # DD.MM.YYYY
     m = re.search(r"\b(\d{1,2})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(20\d{2})\b", text)
     if m:
         res = valid_date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
         if res:
             return res
 
-    # Év nélküli dátum (pl. "dec. 26."), érvényes évszámmal
     if default_year and 2010 <= default_year <= max_year:
         m = re.search(rf"\b({MONTH_PATTERN})\.?\s+(\d{{1,2}})\.?(?!\d)", lower)
         if m:
@@ -181,7 +188,6 @@ def parse_date(
             if res:
                 return res
 
-        # Numerikus MM. DD. (pl. "12. 26.")
         m = re.search(
             r"(?<!\d)(0?[1-9]|1[0-2])\.\s*(0?[1-9]|[12]\d|3[01])\.(?!\d|\s*(?:MB|KB|GB)\b)",
             text,
@@ -341,6 +347,7 @@ def get_video_duration(ffprobe_cmd: str, path: Path) -> float:
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=30,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe hiba: {proc.stderr.strip()}")
@@ -411,6 +418,7 @@ def trim_video_end(
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=300,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg hiba: {proc.stderr.strip()}")
@@ -532,13 +540,642 @@ def download_video(video: dict, trim_seconds: float = TRIM_END_SECONDS) -> Path:
     return target_path
 
 
-def main() -> int:
+def normalize_match_text(text: str) -> str:
+    text = text.replace("&", " and ")
+    text = re.sub(r"['’\"`´]", "", text)
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_adv_week_and_title(video: dict) -> tuple[int | None, str]:
+    path_name = urllib.parse.unquote(Path(urllib.parse.urlsplit(video["url"]).path).name)
+    if path_name.lower().endswith(".mp4"):
+        raw_stem = Path(path_name).stem
+    else:
+        raw_stem = video["title"]
+
+    m = re.match(r"^(?:1[5-9]|[2-9]\d)(0[1-9]|[1-4]\d|5[0-3])[_\-\s]+(.+)$", raw_stem)
+    if m:
+        return int(m.group(1)), re.sub(r"\s+", " ", m.group(2).replace("_", " ")).strip()
+    return None, re.sub(r"\s+", " ", raw_stem.replace("_", " ")).strip()
+
+
+def split_yt_week_and_title(yt_title: str) -> tuple[int | None, str]:
+    m = re.match(r"^\s*(\d{1,2})\s*(?:[.\-–—:]+|\s)\s*(.+)$", yt_title)
+    if m:
+        return int(m.group(1)), m.group(2).strip()
+    return None, yt_title.strip()
+
+
+def fetch_youtube_channel_videos(
+    yt_dlp_cmd: str,
+    channel_url: str = YT_CHANNEL_URL,
+    limit: int = YT_PLAYLIST_LIMIT,
+) -> list[dict]:
+    cmd = [
+        yt_dlp_cmd,
+        "--flat-playlist",
+        "--no-warnings",
+        "--playlist-end", str(limit),
+        "-J",
+        channel_url,
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"yt-dlp csatornalista hiba: {proc.stderr.strip()}")
+
+    data = json.loads(proc.stdout)
+    entries = []
+    for item in data.get("entries") or []:
+        if not isinstance(item, dict):
+            continue
+        title = (item.get("title") or "").strip()
+        raw_url = (item.get("url") or "").strip()
+        video_id = (item.get("id") or "").strip()
+        if raw_url.startswith("http"):
+            url = raw_url
+        elif video_id:
+            url = f"https://www.youtube.com/watch?v={video_id}"
+        else:
+            continue
+        if title:
+            entries.append({"title": title, "url": url})
+    return entries
+
+
+def match_youtube_video(video: dict, entries: list[dict]) -> tuple[dict | None, float]:
+    adv_week, adv_title = extract_adv_week_and_title(video)
+    norm_target = normalize_match_text(adv_title)
+    if not norm_target:
+        return None, 0.0
+
+    # Kétnyelvű fájlnevekből (pl. HU-EN, HU[EN]) külön jelöltek kinyerése
+    target_candidates = [norm_target]
+    for raw_part in re.findall(r"\[([^\]]+)\]", adv_title) + re.split(r"[\[\]\-]+", adv_title):
+        norm_part = normalize_match_text(raw_part)
+        if len(norm_part) >= 4 and norm_part not in target_candidates:
+            target_candidates.append(norm_part)
+
+    full_target_tokens = set(norm_target.split())
+    best_entry = None
+    best_score = 0.0
+
+    for entry in entries:
+        yt_week, yt_stripped = split_yt_week_and_title(entry["title"])
+        yt_candidates = (normalize_match_text(yt_stripped), normalize_match_text(entry["title"]))
+
+        base_score = 0.0
+        for norm_adv in target_candidates:
+            adv_tokens = set(norm_adv.split())
+            for norm_yt in yt_candidates:
+                if not norm_yt:
+                    continue
+                seq_ratio = difflib.SequenceMatcher(None, norm_adv, norm_yt).ratio()
+                yt_tokens = set(norm_yt.split())
+                jaccard = (
+                    len(adv_tokens & yt_tokens) / len(adv_tokens | yt_tokens)
+                    if (adv_tokens and yt_tokens)
+                    else 0.0
+                )
+                base_score = max(base_score, seq_ratio, jaccard)
+
+        if adv_week is not None and yt_week == adv_week and full_target_tokens:
+            norm_yt_main = yt_candidates[0]
+            yt_tokens_main = set(norm_yt_main.split())
+            if (
+                len(norm_yt_main) >= 4
+                and yt_tokens_main
+                and yt_tokens_main <= full_target_tokens
+            ):
+                containment_score = 0.55 + 0.25 * (len(yt_tokens_main) / len(full_target_tokens))
+                base_score = max(base_score, containment_score)
+
+        score = base_score
+        if adv_week is not None and yt_week == adv_week and base_score >= 0.45:
+            score += 0.12
+
+        # Szigorú >, hogy holtversenynél a frissebb feltöltés nyerjen
+        if score > best_score:
+            best_score = score
+            best_entry = entry
+
+    return best_entry, best_score
+
+
+def parse_srt_time(ts: str) -> int | None:
+    m = _SRT_TIME_RE.search(ts)
+    if not m:
+        return None
+    h, mi, s, ms_raw = m.groups()
+    ms = int(ms_raw.ljust(3, "0")[:3])
+    return ((int(h) * 60 + int(mi)) * 60 + int(s)) * 1000 + ms
+
+
+def format_srt_time(ms: int) -> str:
+    ms = max(0, int(round(ms)))
+    hours, rem = divmod(ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    seconds, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def _normalize_cue_line(line: str) -> str:
+    return re.sub(r"\s+", " ", line).strip().lower()
+
+
+def _clean_cue_lines(content_lines: list[str]) -> list[str]:
+    joined = "\n".join(content_lines)
+    joined = re.sub(r"\[\s*[^\]]*\s*\]", "", joined)
+    joined = re.sub(r"<[^>]+>", "", joined)
+    joined = re.sub(r"\{\\[^}]*\}", "", joined)
+    joined = html.unescape(joined)
+    joined = re.sub(r"[\u200b-\u200f\ufeff]", "", joined)
+    new_lines = []
+    for line in joined.split("\n"):
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if line:
+            new_lines.append(line)
+    return new_lines
+
+
+def _wrap_single_chunk(text: str, max_lines: int, max_chars: int) -> list[str]:
+    wrapped = textwrap.wrap(
+        text,
+        width=max_chars,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    if max_lines == 2 and len(wrapped) == 2:
+        words = text.split()
+        best = None
+        for i in range(1, len(words)):
+            l1 = " ".join(words[:i])
+            l2 = " ".join(words[i:])
+            if len(l1) <= max_chars and len(l2) <= max_chars:
+                score = abs(len(l1) - len(l2))
+                if l1[-1] in ".?!,;:-":
+                    score -= 6
+                if best is None or score < best[0]:
+                    best = (score, [l1, l2])
+        if best:
+            return best[1]
+    return wrapped
+
+
+def _split_text_into_chunks(
+    lines: list[str],
+    max_lines: int,
+    max_chars: int,
+) -> list[list[str]]:
+    if len(lines) <= max_lines and all(len(line) <= max_chars for line in lines):
+        return [lines]
+
+    # Párbeszéd-sorokat (- ...) lehetőleg ne vonjunk egybe
+    if len(lines) >= 2 and any(line.startswith("-") for line in lines):
+        chunks: list[list[str]] = []
+        for line in lines:
+            chunks.extend(_split_text_into_chunks([line], max_lines, max_chars))
+        return chunks
+
+    full_text = re.sub(r"\s+", " ", " ".join(lines)).strip()
+    if not full_text:
+        return []
+
+    wrapped = textwrap.wrap(
+        full_text,
+        width=max_chars,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+    if len(wrapped) <= max_lines:
+        return [_wrap_single_chunk(full_text, max_lines, max_chars)]
+
+    words = full_text.split()
+    num_chunks = math.ceil(len(wrapped) / max_lines)
+    while num_chunks <= len(words):
+        chunks = []
+        start_idx = 0
+        ok = True
+        for c_idx in range(num_chunks):
+            remaining_chunks = num_chunks - c_idx
+            if remaining_chunks == 1:
+                end_idx = len(words)
+            else:
+                target_chars = len(" ".join(words[start_idx:])) / remaining_chunks
+                best_end = None
+                cur_len = 0
+                for j in range(start_idx, len(words) - (remaining_chunks - 1)):
+                    cur_len += len(words[j]) + (1 if j > start_idx else 0)
+                    score = abs(cur_len - target_chars)
+                    if words[j][-1] in ".?!":
+                        score -= 10
+                    elif words[j][-1] in ",;:":
+                        score -= 5
+                    if best_end is None or score < best_end[0]:
+                        best_end = (score, j + 1)
+                end_idx = best_end[1] if best_end else start_idx + 1
+
+            piece = " ".join(words[start_idx:end_idx])
+            piece_wrapped = _wrap_single_chunk(piece, max_lines, max_chars)
+            if len(piece_wrapped) > max_lines:
+                ok = False
+                break
+            chunks.append(piece_wrapped)
+            start_idx = end_idx
+        if ok:
+            return chunks
+        num_chunks += 1
+
+    return [wrapped[i:i + max_lines] for i in range(0, len(wrapped), max_lines)]
+
+
+def clean_srt_text(
+    raw: str,
+    max_lines: int = SUBTITLE_MAX_LINES,
+    max_chars: int = SUBTITLE_MAX_CHARS,
+) -> str:
+    text = raw.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = re.split(r"\n{2,}", text.strip())
+    raw_cues: list[dict] = []
+
+    for block in blocks:
+        lines = block.split("\n")
+        if len(lines) >= 2 and "-->" in lines[1] and lines[0].strip().isdigit():
+            time_line = lines[1].strip()
+            content_lines = lines[2:]
+        elif len(lines) >= 1 and "-->" in lines[0]:
+            time_line = lines[0].strip()
+            content_lines = lines[1:]
+        else:
+            continue
+
+        parts = time_line.split("-->", 1)
+        if len(parts) != 2:
+            continue
+        start_ms = parse_srt_time(parts[0])
+        end_ms = parse_srt_time(parts[1])
+        if start_ms is None or end_ms is None or end_ms <= start_ms:
+            continue
+
+        new_lines = _clean_cue_lines(content_lines)
+        if not new_lines:
+            continue
+
+        raw_cues.append({"start": start_ms, "end": end_ms, "lines": new_lines})
+
+    if not raw_cues:
+        if any("-->" in ln for ln in text.splitlines()):
+            return ""
+        fallback = "\n".join(_clean_cue_lines(text.split("\n")))
+        return (fallback + "\n") if fallback else ""
+
+    raw_cues.sort(key=lambda c: (c["start"], c["end"]))
+
+    # 1. Gördülő (rolling) YouTube-ismétlések és ~10 ms-os villanó blokkok kiszűrése
+    deduped: list[dict] = []
+    for idx, curr in enumerate(raw_cues):
+        curr_dur = curr["end"] - curr["start"]
+        curr_norm = [_normalize_cue_line(line) for line in curr["lines"]]
+
+        if not deduped:
+            if curr_dur <= 120 and idx + 1 < len(raw_cues):
+                nxt = raw_cues[idx + 1]
+                nxt_norm = [_normalize_cue_line(line) for line in nxt["lines"]]
+                if (
+                    nxt["start"] - curr["end"] <= 150
+                    and len(curr_norm) <= len(nxt_norm)
+                    and nxt_norm[:len(curr_norm)] == curr_norm
+                ):
+                    continue
+            deduped.append({
+                "start": curr["start"],
+                "end": curr["end"],
+                "lines": list(curr["lines"]),
+                "raw_lines": list(curr["lines"]),
+            })
+            continue
+
+        prev = deduped[-1]
+        gap = curr["start"] - prev["end"]
+        prev_raw_norm = [_normalize_cue_line(line) for line in prev["raw_lines"]]
+
+        if curr_dur <= 120 and gap <= 150:
+            max_k = min(len(prev_raw_norm), len(curr_norm))
+            if any(prev_raw_norm[-k:] == curr_norm for k in range(1, max_k + 1)):
+                prev["end"] = max(prev["end"], curr["end"])
+                continue
+            if all(line in prev_raw_norm for line in curr_norm):
+                prev["end"] = max(prev["end"], curr["end"])
+                continue
+
+        if gap <= 1500:
+            overlap = 0
+            max_k = min(len(prev_raw_norm), len(curr_norm))
+            for k in range(max_k, 0, -1):
+                if prev_raw_norm[-k:] == curr_norm[:k]:
+                    overlap = k
+                    break
+
+            if overlap > 0:
+                new_lines = curr["lines"][overlap:]
+                if not new_lines:
+                    prev["end"] = max(prev["end"], curr["end"])
+                    continue
+                deduped.append({
+                    "start": curr["start"],
+                    "end": curr["end"],
+                    "lines": new_lines,
+                    "raw_lines": list(curr["lines"]),
+                })
+                continue
+
+        if (
+            gap <= 200
+            and len(prev["lines"]) == 1
+            and len(curr["lines"]) == 1
+            and (prev["end"] - prev["start"]) <= 1500
+            and prev["lines"][0][-1] not in ".?!"
+        ):
+            pn = _normalize_cue_line(prev["lines"][0])
+            cn = curr_norm[0]
+            if cn == pn or cn.startswith(pn + " "):
+                prev["lines"] = list(curr["lines"])
+                prev["raw_lines"] = list(curr["lines"])
+                prev["end"] = max(prev["end"], curr["end"])
+                continue
+
+        deduped.append({
+            "start": curr["start"],
+            "end": curr["end"],
+            "lines": list(curr["lines"]),
+            "raw_lines": list(curr["lines"]),
+        })
+
+    # 2. Tördelés / szétbontás szigorúan legfeljebb max_lines (2) sorra
+    split_cues: list[dict] = []
+    for cue in deduped:
+        chunks = _split_text_into_chunks(cue["lines"], max_lines, max_chars)
+        if not chunks:
+            continue
+        if len(chunks) == 1:
+            split_cues.append({
+                "start": cue["start"],
+                "end": cue["end"],
+                "lines": chunks[0],
+            })
+            continue
+
+        weights = [max(1, len(" ".join(chunk))) for chunk in chunks]
+        total_weight = sum(weights)
+        duration = cue["end"] - cue["start"]
+        cur_start = cue["start"]
+
+        for c_idx, chunk_lines in enumerate(chunks):
+            if c_idx == len(chunks) - 1:
+                cur_end = cue["end"]
+            else:
+                part_ms = round(duration * weights[c_idx] / total_weight)
+                cur_end = cur_start + max(1, part_ms)
+                remaining = len(chunks) - 1 - c_idx
+                max_allowed_end = cue["end"] - remaining
+                if cur_end > max_allowed_end:
+                    cur_end = max(cur_start + 1, max_allowed_end)
+
+            if cur_end > cur_start:
+                split_cues.append({
+                    "start": cur_start,
+                    "end": cur_end,
+                    "lines": chunk_lines,
+                })
+            cur_start = cur_end
+
+    # 3. Átfedések megszüntetése, hogy egyszerre biztosan csak egy 2 soros blokk jelenjen meg
+    non_overlapping: list[dict] = []
+    for cue in split_cues:
+        if cue["end"] <= cue["start"]:
+            continue
+        if non_overlapping and non_overlapping[-1]["end"] > cue["start"]:
+            non_overlapping[-1]["end"] = cue["start"]
+            if non_overlapping[-1]["end"] <= non_overlapping[-1]["start"]:
+                non_overlapping.pop()
+        non_overlapping.append(cue)
+
+    cleaned_blocks = [
+        f"{idx}\n{format_srt_time(cue['start'])} --> {format_srt_time(cue['end'])}\n"
+        + "\n".join(cue["lines"])
+        for idx, cue in enumerate(non_overlapping, start=1)
+    ]
+    return ("\n\n".join(cleaned_blocks) + "\n") if cleaned_blocks else ""
+
+
+def pick_best_srt(directory: Path) -> Path | None:
+    preferred = ("sub.en.srt", "sub.en-orig.srt", "sub.en-US.srt", "sub.en-GB.srt")
+    for name in preferred:
+        candidate = directory / name
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    others = sorted(
+        (p for p in directory.glob("*.srt") if p.is_file() and p.stat().st_size > 0),
+        key=lambda p: p.name.lower(),
+    )
+    return others[0] if others else None
+
+
+def download_and_clean_subtitle(
+    yt_dlp_cmd: str,
+    yt_url: str,
+    output_path: Path,
+) -> Path:
+    ffmpeg_cmd = find_tool("ffmpeg")
+    base_cmd = [
+        yt_dlp_cmd,
+        "--no-warnings",
+        "--no-playlist",
+        "--skip-download",
+        "--sub-langs", "en,en-orig,en-US,en-GB",
+        "--sub-format", "srt/vtt/best",
+    ]
+    if ffmpeg_cmd:
+        base_cmd += [
+            "--ffmpeg-location", str(Path(ffmpeg_cmd).parent),
+            "--convert-subs", "srt",
+        ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        out_tmpl = str(tmp_path / "sub.%(ext)s")
+
+        # 1. Kézi angol felirat előnyben részesítése, 2. automatikus tartalék
+        last_err = ""
+        srt_file = None
+        for mode_flag, mode_label in (
+            ("--write-subs", "kézi"),
+            ("--write-auto-subs", "automatikus"),
+        ):
+            print(f"Angol felirat keresése ({mode_label})...")
+            proc = subprocess.run(
+                [*base_cmd, mode_flag, "-o", out_tmpl, yt_url],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+            srt_file = pick_best_srt(tmp_path)
+            if srt_file:
+                break
+            if proc.stderr.strip():
+                last_err = proc.stderr.strip()
+
+        if not srt_file:
+            if not ffmpeg_cmd and any(tmp_path.glob("*.vtt")):
+                raise RuntimeError(
+                    "Csak VTT felirat volt elérhető, az SRT-be konvertáláshoz FFmpeg szükséges."
+                )
+            detail = f" ({last_err})" if last_err else ""
+            raise RuntimeError(f"Nem található angol felirat ehhez a videóhoz.{detail}")
+
+        raw_text = srt_file.read_text(encoding="utf-8-sig", errors="replace")
+        cleaned = clean_srt_text(raw_text)
+        if not cleaned.strip():
+            raise RuntimeError("A letöltött felirat tisztítás után üres lett.")
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_out = output_path.with_name(f"{output_path.stem}.tmp.srt")
+        try:
+            temp_out.write_text(cleaned, encoding="utf-8")
+            temp_out.replace(output_path)
+        except BaseException:
+            temp_out.unlink(missing_ok=True)
+            raise
+
+    print(f"Tisztított felirat kész: {output_path}")
+    return output_path
+
+
+def handle_subtitle(
+    selected_video: dict,
+    video_path: Path,
+    explicit_yt_url: str | None = None,
+) -> None:
+    subtitle_path = video_path.with_name(f"{video_path.stem}{SUBTITLE_SUFFIX}")
+    if subtitle_path.exists() and subtitle_path.stat().st_size > 0:
+        print(f"Már megvan az angol felirat: {subtitle_path}")
+        return
+
+    yt_dlp_cmd = find_tool("yt-dlp")
+    if not yt_dlp_cmd:
+        raise RuntimeError(
+            "Nem található a yt-dlp. Telepítsd (pl. winget install yt-dlp.yt-dlp), "
+            "vagy másold a yt-dlp.exe fájlt a szkript mellé."
+        )
+
+    yt_url = explicit_yt_url
+    if not yt_url:
+        print("YouTube csatorna videólistájának lekérése...")
+        entries = fetch_youtube_channel_videos(yt_dlp_cmd)
+        best_entry, best_score = match_youtube_video(selected_video, entries)
+
+        if best_entry and best_score >= YT_MIN_MATCH_SCORE:
+            yt_url = best_entry["url"]
+            print(f"Párosított YouTube videó: {best_entry['title']} (egyezés: {best_score:.2f})")
+            print(f"  {yt_url}")
+        else:
+            if best_entry:
+                print(
+                    f"Nincs elég biztos YouTube-egyezés "
+                    f"(legközelebbi: {best_entry['title']!r}, pontszám: {best_score:.2f})."
+                )
+            else:
+                print("Nem található megfelelő videó a YouTube csatornán.")
+            try:
+                manual = input("Illeszd be a YouTube linket (Enter = kihagyás): ").strip()
+            except EOFError:
+                print("Nem interaktív futtatás: felirat kihagyva (használd a --yt-url kapcsolót).")
+                return
+            if not manual:
+                print("Felirat letöltése kihagyva.")
+                return
+            yt_url = manual
+
+    download_and_clean_subtitle(yt_dlp_cmd, yt_url, subtitle_path)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Szombati sáfársági videó és angol YouTube felirat letöltése."
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="Csak a 10 legfrissebb videó listázása letöltés nélkül.",
+    )
+    parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="Ha nincs pontos találat az adott szombatra, kérdés nélkül a legfrissebbet tölti le.",
+    )
+    parser.add_argument(
+        "--no-trim",
+        action="store_true",
+        help="Kihagyja az outro levágását a videó végéről.",
+    )
+    parser.add_argument(
+        "--no-sub",
+        action="store_true",
+        help="Kihagyja a YouTube angol felirat letöltését.",
+    )
+    parser.add_argument(
+        "--yt-url",
+        default=None,
+        help="Konkrét YouTube videó URL megadása az automatikus keresés helyett.",
+    )
+    parser.add_argument(
+        "--clean-srt",
+        default=None,
+        metavar="FAJL.SRT",
+        help="Egy már meglévő SRT feliratfájl megtisztítása (max. 2 sorosra, átfedések nélkül).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
 
-    list_only = "--list" in sys.argv
-    allow_latest = "--latest" in sys.argv
-    trim_seconds = 0.0 if "--no-trim" in sys.argv else TRIM_END_SECONDS
+    args = parse_args(argv)
+
+    if args.clean_srt:
+        srt_path = Path(args.clean_srt)
+        if not srt_path.is_file():
+            print(f"Nem található a feliratfájl: {srt_path}")
+            return 1
+        raw_text = srt_path.read_text(encoding="utf-8-sig", errors="replace")
+        cleaned = clean_srt_text(raw_text)
+        if not cleaned.strip():
+            print("A felirat tisztítás után üres lett, az eredeti fájl változatlan maradt.")
+            return 1
+        temp_out = srt_path.with_name(f"{srt_path.stem}.tmp.srt")
+        try:
+            temp_out.write_text(cleaned, encoding="utf-8")
+            temp_out.replace(srt_path)
+        except BaseException:
+            temp_out.unlink(missing_ok=True)
+            raise
+        print(f"Felirat megtisztítva (max. {SUBTITLE_MAX_LINES} sor): {srt_path}")
+        return 0
+
+    trim_seconds = 0.0 if args.no_trim else TRIM_END_SECONDS
     target = get_target_saturday()
 
     print(f"Célzott szombat: {target.isoformat()}")
@@ -561,7 +1198,7 @@ def main() -> int:
         reverse=True,
     )
 
-    if list_only:
+    if args.list:
         print(f"\nTalált videók száma: {len(videos)} (dátummal: {len(dated)})")
         for v in (dated[:10] if dated else videos[:10]):
             d = v["date"].isoformat() if v["date"] else "ismeretlen"
@@ -584,7 +1221,7 @@ def main() -> int:
         print(f"A legfrissebb elérhető videó: {latest['date'].isoformat()} | {fn}")
         print(f"  Cím/sor: {latest['title']}")
 
-        if allow_latest:
+        if args.latest:
             selected = latest
         else:
             try:
@@ -600,10 +1237,17 @@ def main() -> int:
             selected = latest
 
     try:
-        download_video(selected, trim_seconds=trim_seconds)
+        final_video_path = download_video(selected, trim_seconds=trim_seconds)
     except Exception as e:
         print(f"Hiba: {e}")
         return 1
+
+    if DOWNLOAD_SUBTITLE and not args.no_sub:
+        try:
+            handle_subtitle(selected, final_video_path, explicit_yt_url=args.yt_url)
+        except Exception as e:
+            print(f"Felirat hiba (a videó sikeresen megmaradt): {e}")
+            return 1
 
     return 0
 
